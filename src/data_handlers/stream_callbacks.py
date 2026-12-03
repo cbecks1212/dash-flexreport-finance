@@ -1,25 +1,40 @@
 import asyncio
-import os
+import json
 import threading
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
-from dash import html, dcc, callback, Input, Output, State, MATCH, Patch, no_update
+from dash import html, callback, clientside_callback, ctx, set_props, Input, Output, State, MATCH, ALL, Patch, no_update
+from dash.exceptions import PreventUpdate
 import dash_bootstrap_components as dbc
+from flask import redirect
 import httpx
 import pandas as pd
 import plotly.express as px
-from flexreportfinance import FlexreportClient
-
-from src.layout.stream_layout import display_card
+from src.auth.auth import current_client
+from src.layout.snapshot_details import snapshot_details
+from src.layout.stream_layout import display_card, modal_body, REPORT_EVENTS, CREATING_REPORT, OPEN_REPORT, TOPIC_LABELS
 
 PILL_SHOWN = {}
 PILL_HIDDEN = {"display": "none"}
 
-PRICE_EVENTS = {"biggest_mover", "biggest_loser"}
+MARKET_CLOSED = dbc.Alert(
+    "US markets are closed, so real-time updates will be intermittent. "
+    "Events are most frequent from 9:30am to 4pm ET.",
+    color="warning",
+    className="small text-center py-2",
+)
+
+CHART_FREQUENCY = "five_minute"  # 78 bars a day: enough shape for a card, ~5x lighter than one_minute
+MAX_CARDS = 60  # the feed keeps the newest cards; older ones are dropped from the page
+
+PRICE_EVENTS = {"biggest_mover", "biggest_loser", "company_update", "8k_release", "financials_release", "ir_publication", "eps_release", "eps_update", "transcript_update"}
 
 
-def price_chart(client, symbol):
+def price_chart(client, symbol, frequency = "one_minute"):
     try:
-        data = client.data.get_data("/detect-intraday-outlier-jumps", parameters={"symbol": symbol})
+        data = client.data.get_data("/detect-intraday-outlier-jumps", parameters={"symbol": symbol, "frequency" : frequency})
     except httpx.HTTPError:
         return None   # no intraday data (e.g. market closed): card shows without a chart
     if not data.get("series"):
@@ -31,67 +46,235 @@ def price_chart(client, symbol):
     fig.update_layout(height=200, margin={"l": 0, "r": 0, "t": 0, "b": 0}, xaxis_title=None, yaxis_title=None)
     return fig
 
+def company_snapshot(client, symbol):
+    try:
+        return client.data.get_data("/get-company-snapshot", parameters={"symbol" : symbol})
+    except httpx.HTTPError:
+        return None
+
+
+def enrich(client, event, frequency = "one_minute"):
+    """Adds the chart a card shows (one API call). The snapshot is fetched when its modal tab is opened."""
+    if event.get("event_type") in PRICE_EVENTS:
+        event["fig"] = price_chart(client, event.get("symbol"), frequency=frequency)
+    return event
+
+
+# Each card's event, kept on the server so the card sent to the browser is just its face.
+# fill_modal reads it back when More Info is opened. Shared by all users (the keys are random
+# card ids), so it's capped: past the cap the oldest entries go, and an old card's modal
+# says the update is no longer available.
+_card_events: "OrderedDict[str, dict]" = OrderedDict()
+_card_events_lock = threading.Lock()
+CARD_EVENTS_LIMIT = 2000
+
+
+def remember(index, event):
+    with _card_events_lock:
+        _card_events[index] = {k: v for k, v in event.items() if k != "fig"}
+        while len(_card_events) > CARD_EVENTS_LIMIT:
+            _card_events.popitem(last=False)
+
+
+def recall(index):
+    with _card_events_lock:
+        return _card_events.get(index)
+
+
+def forget(index):
+    with _card_events_lock:
+        _card_events.pop(index, None)
+
+
+def recent_events(client, topics):
+    """The past ~12 hours of each topic (the API's event cache), oldest first.
+
+    The endpoint takes one event type per call and returns flat events; the stream nests
+    the fields under "payload", so they're reshaped to match and share display_card.
+    """
+    events = []
+    for topic in topics:
+        try:
+            result = client.data.get_data("/get-realtime-events", parameters={"event_type": topic}, progress=False)
+        except httpx.HTTPError:
+            continue  # no history for this topic: its cards just start with the live stream
+        for event in result.get("events", []) if isinstance(result, dict) else result or []:
+            # The list ends with a cache marker ({"symbol": None, "event_type": None, "is_cached": True}), not an event
+            if not event.get("symbol"):
+                continue
+            events.append({
+                "event_type": event.get("event_type") or topic,
+                "symbol": event.get("symbol"),
+                "timestamp": event.get("timestamp"),
+                "payload": event,
+                "history": True,  # its report is already written: display_card enables the button
+            })
+    return sorted(events, key=lambda e: e["timestamp"] or "")
+
+
 
 @callback(
     Output("card-container", "children"),
     Output("live-pill", "style"),
-    Input("event-type", "value"),
+    Input("applied-topics", "data"),
     prevent_initial_call=True
 )
 async def stream_new_events(selected_value):
+    # report-ready and feed-index are updated with set_props, not declared as Outputs:
+    # Dash holds back any callback whose input is an output of a still-running callback,
+    # and this one runs for as long as the stream is open.
 
     # Cleared dropdown: empty the feed instead of streaming every topic
     if not selected_value:
+        set_props("market-banner", {"children": None})
+        set_props("report-ready", {"data": []})
+        set_props("feed-index", {"data": []})
         yield Patch().clear(), PILL_HIDDEN
         return
 
-    queue =  asyncio.Queue()
-    loop =  asyncio.get_running_loop()
-    stop_event = threading.Event()
+    # Read the session here, during the request: the producer thread has no request context
+    client = current_client()
+    if client is None:
+        # Signed out (e.g. the server restarted): bring the sign-in modal back
+        set_props("signin-modal", {"is_open": True})
+        set_props("apply-topics", {"disabled": False})  # lets the user retry after signing in
+        yield html.Div("Please sign in to stream events.", className="text-danger"), PILL_HIDDEN
+        return
 
-    def producer():
+    # The banner sits outside card-container, so clearing the feed doesn't wipe it.
+    # The endpoint answers a bare bool (True = open); a failed check just skips the banner.
+    try:
+        closed = not await asyncio.to_thread(client.data.get_data, "/is-market-open", progress=False)
+    except httpx.HTTPError:
+        closed = False
+    set_props("market-banner", {"children": MARKET_CLOSED if closed else None})
+
+    topics = selected_value + ["report_plan"]  # report_plan is always on: it enables the report buttons
+    loop = asyncio.get_running_loop()
+    stop_event = threading.Event()
+    # Two queues so the feed stays in time order: the past 12 hours first, then live events.
+    # The live stream connects right away and buffers, so nothing is missed while history loads.
+    history_queue = asyncio.Queue()
+    live_queue = asyncio.Queue()
+    HISTORY_DONE = {"history_done": True}
+
+    def put(queue, item):
+        asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+
+    def load_history():
+        # No past report plans needed: history cards' reports are already written.
+        # Only the newest MAX_CARDS would stay on the page: skip the rest before fetching their charts.
+        events = recent_events(client, selected_value)[-MAX_CARDS:]
+        # Charts are fetched 4 at a time; cards still go out oldest first
+        pool = ThreadPoolExecutor(max_workers=4)
         try:
-            with FlexreportClient(os.getenv("FLEXREPORT_USER"), os.getenv("FLEXREPORT_PWD")) as client:
-                for event_id, event in client.events.stream(topics=selected_value):
-                    if stop_event.is_set():
-                        break
-                    if event.get("event_type") in PRICE_EVENTS:
-                        event["fig"] = price_chart(client, event.get("symbol"))
-                    asyncio.run_coroutine_threadsafe(queue.put(event), loop)
+            futures = [pool.submit(enrich, client, event, CHART_FREQUENCY) for event in events]
+            for future in futures:
+                if stop_event.is_set():
+                    break
+                try:
+                    put(history_queue, future.result())
+                except Exception:
+                    continue  # one bad event shouldn't stop the rest of the history
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)  # topics changed: drop the fetches not yet started
+            put(history_queue, HISTORY_DONE)
+
+    def stream_live():
+        # No `with`: the client belongs to the user's session and outlives this stream
+        try:
+            for event_id, event in client.events.stream(topics=topics):
+                if stop_event.is_set():
+                    break
+                put(live_queue, enrich(client, event, CHART_FREQUENCY))
         except Exception as e:
-            asyncio.run_coroutine_threadsafe(
-                queue.put({"error" : str(e)}),
-                loop
-            )
+            put(live_queue, {"error": str(e)})
         else:
             # Server ended the stream without an error
-            asyncio.run_coroutine_threadsafe(queue.put({"error" : "stream closed"}), loop)
-    thread = threading.Thread(target=producer, daemon=True)
-    thread.start()
+            put(live_queue, {"error": "stream closed"})
 
- # Clear the current feed
+    threading.Thread(target=load_history, daemon=True).start()
+    threading.Thread(target=stream_live, daemon=True).start()
+
+    # Clear the current feed
+    set_props("report-ready", {"data": []})
+    set_props("feed-index", {"data": []})
     yield Patch().clear(), PILL_SHOWN
+
+    ready = set()  # tickers whose report plan has arrived
+    seen = set()  # an event published while history loaded can come from both sources
+    shown = deque()  # card indexes on the page, newest first
+    queue = history_queue
 
     try:
         while True:
             event = await queue.get()
 
+            if event is HISTORY_DONE:
+                queue = live_queue
+                continue
+
             if event.get("error"):
+                set_props("apply-topics", {"disabled": False})  # lets the user retry the same topics
                 yield html.Div(
                     f"Stream error: {event['error']}",
                     className="text-danger"
                 ), PILL_HIDDEN
                 break
 
+            symbol = event.get("symbol")
+
+            timestamp = event.get("timestamp") or (event.get("payload") or {}).get("timestamp")
+            if timestamp:
+                key = (event.get("event_type"), symbol, timestamp)
+                if key in seen:
+                    continue
+                seen.add(key)
+
+            if event.get("event_type") == "report_plan":
+                if symbol not in ready:
+                    ready.add(symbol)
+                    ready_patch = Patch()
+                    ready_patch.append(symbol)
+                    set_props("report-ready", {"data": ready_patch})
+                    yield no_update, no_update
+                continue
+
+            if event.get("event_type") in REPORT_EVENTS and symbol in ready:
+                # A new filing means a new report is being written for this ticker
+                ready.discard(symbol)
+                ready_patch = Patch()
+                ready_patch.remove(symbol)
+                set_props("report-ready", {"data": ready_patch})
+
+            index = uuid4().hex
+            remember(index, event)
+            shown.append(index)  # bookkeeping for the cap, oldest first; the page order is set by the Patch below
+
+            # Newest first: history arrives oldest first, so prepending leaves the newest on top
             patch = Patch()
-            patch.append(
+            patch.prepend(
                 dbc.Col(
-                    display_card(event),
+                    display_card(event, index, live_report=not event.get("history")),
+                    # symbol and event in the id let the sidebar filters show/hide the card
+                    id={"type": "card-col", "index": index, "symbol": symbol or "", "event": event.get("event_type") or ""},
                     xs=12,
                     sm=6,
                     lg=4
                 )
             )
+
+            # Tells the sidebar filters a card arrived
+            index_patch = Patch()
+            index_patch.prepend({"symbol": symbol, "event": event.get("event_type")})
+
+            # Past the cap, the oldest card (now last, at position MAX_CARDS) leaves in the same update
+            if len(shown) > MAX_CARDS:
+                del patch[MAX_CARDS]
+                del index_patch[MAX_CARDS]
+                forget(shown.popleft())
+
+            set_props("feed-index", {"data": index_patch})
 
             yield patch, no_update
 
@@ -99,29 +282,159 @@ async def stream_new_events(selected_value):
         stop_event.set()
 
 
-REPORT_BTN = {"type": "report-btn", "index": MATCH, "symbol": MATCH}
-REPORT_DOWNLOAD = {"type": "report-download", "index": MATCH, "symbol": MATCH}
+# Apply copies the dropdown's picks into applied-topics, which (re)starts the stream.
+# Both run in the browser, so picking topics sends nothing to the server.
+clientside_callback(
+    "function(n_clicks, topics) { return topics || []; }",
+    Output("applied-topics", "data"),
+    Input("apply-topics", "n_clicks"),
+    State("event-type", "value"),
+    prevent_initial_call=True
+)
+
+# Apply is only enabled while the picks differ from what the feed is streaming
+clientside_callback(
+    """
+    function(topics, applied) {
+        const key = (t) => JSON.stringify([...(t || [])].sort());
+        return key(topics) === key(applied);
+    }
+    """,
+    Output("apply-topics", "disabled"),
+    Input("event-type", "value"),
+    Input("applied-topics", "data"),
+)
+
+
+ALL_CARD_COLS = {"type": "card-col", "index": ALL, "symbol": ALL, "event": ALL}
+
+# Sidebar filters, run in the browser: no server thread, and the stream isn't restarted.
+# Re-runs on every new card (feed-index) so the options stay current and new cards respect the filters.
+clientside_callback(
+    """
+    function(feed, tickers, events, ids) {
+        const nu = window.dash_clientside.no_update;
+        const labels = %s;
+        ids = ids || [];
+        tickers = tickers || [];
+        events = events || [];
+
+        if (!ids.length) {
+            // Empty feed (new topics or cleared): hide the filters and reset them
+            return [{display: "none"}, [], [], tickers.length ? [] : nu, events.length ? [] : nu, [], {display: "none"}];
+        }
+
+        const count = (key) => ids.reduce((acc, id) => (acc[id[key]] = (acc[id[key]] || 0) + 1, acc), {});
+        const tickerCounts = count("symbol");
+        const eventCounts = count("event");
+        const tickerOptions = Object.keys(tickerCounts).filter(Boolean).sort()
+            .map(t => ({label: `${t} (${tickerCounts[t]})`, value: t}));
+        const eventOptions = Object.keys(eventCounts).filter(Boolean)
+            .sort((a, b) => (labels[a] || a).localeCompare(labels[b] || b))
+            .map(e => ({label: `${labels[e] || e} (${eventCounts[e]})`, value: e}));
+
+        const shown = ids.map(id =>
+            (!tickers.length || tickers.includes(id.symbol)) && (!events.length || events.includes(id.event))
+        );
+        const cardStyles = shown.map(s => (s ? {} : {display: "none"}));
+        const emptyStyle = shown.some(Boolean) ? {display: "none"} : {};
+
+        return [{}, tickerOptions, eventOptions, nu, nu, cardStyles, emptyStyle];
+    }
+    """ % json.dumps(TOPIC_LABELS),
+    Output("feed-filters", "style"),
+    Output("ticker-filter", "options"),
+    Output("event-filter", "options"),
+    Output("ticker-filter", "value"),
+    Output("event-filter", "value"),
+    Output(ALL_CARD_COLS, "style"),
+    Output("filter-empty", "style"),
+    Input("feed-index", "data"),
+    Input("ticker-filter", "value"),
+    Input("event-filter", "value"),
+    State(ALL_CARD_COLS, "id"),
+)
+
+
+ALL_REPORT_BTNS = {"type": "report-btn", "index": ALL, "symbol": ALL}
 
 
 @callback(
-    Output(REPORT_DOWNLOAD, "data"),
-    Output(REPORT_BTN, "children"),
-    Input(REPORT_BTN, "n_clicks"),
-    State(REPORT_BTN, "id"),
-    running=[(Output(REPORT_BTN, "disabled"), True, False)],
+    Output(ALL_REPORT_BTNS, "disabled"),
+    Output(ALL_REPORT_BTNS, "children"),
+    Input("report-ready", "data"),
+    State(ALL_REPORT_BTNS, "id"),
     prevent_initial_call=True
 )
-def download_report(n_clicks, button_id):
-    symbol = button_id["symbol"]
+def sync_report_buttons(ready, button_ids):
+    # A button's state depends only on its ticker: enabled once that ticker's report plan arrives
+    ready = set(ready or [])
+    is_ready = [button_id["symbol"] in ready for button_id in button_ids]
+    return (
+        [not r for r in is_ready],
+        [OPEN_REPORT if r else CREATING_REPORT for r in is_ready],
+    )
+
+
+# Runs in the browser, so opening a modal doesn't take one of the server's threads.
+# dbc.Modal sets is_open back to False itself when closed.
+clientside_callback(
+    "function(n_clicks) { return true; }",
+    Output({"type": "info-modal", "index": MATCH}, "is_open"),
+    Input({"type": "info-btn", "index": MATCH}, "n_clicks"),
+    prevent_initial_call=True
+)
+
+
+@callback(
+    Output({"type": "info-body", "index": MATCH}, "children"),
+    Input({"type": "info-btn", "index": MATCH}, "n_clicks"),
+    prevent_initial_call=True
+)
+def fill_modal(n_clicks):
+    # Built on the first open only; the modal keeps it after that
+    if n_clicks and n_clicks > 1:
+        raise PreventUpdate
+    index = ctx.triggered_id["index"]
+    record = recall(index)
+    if record is None:
+        return html.P("This update is no longer available. Apply your topics again to reload the feed.", className="text-muted")
+    return modal_body(record, index)
+
+
+@callback(
+    Output({"type": "snapshot-body", "index": MATCH}, "children"),
+    Output({"type": "snapshot-body", "index": MATCH}, "className"),
+    Input({"type": "info-tabs", "index": MATCH}, "active_tab"),
+    State({"type": "snapshot-body", "index": MATCH}, "className"),
+    prevent_initial_call=True
+)
+def fill_snapshot(active_tab, status):
+    # Fetched the first time the tab is opened; "snapshot-pending" marks it as not loaded yet
+    if active_tab != "snapshot" or status != "snapshot-pending":
+        raise PreventUpdate
+    client = current_client()
+    if client is None:
+        return html.P("Sign in to see the company snapshot.", className="text-muted"), status
+    record = recall(ctx.triggered_id["index"]) or {}
+    symbol = record.get("symbol")
+    return snapshot_details(company_snapshot(client, symbol) if symbol else None), ""
+
+
+# Flask route, registered on app.server in main.py: a card's report button links here
+# (new tab), and the redirect lets the browser show the PDF inline
+def open_report(symbol):
+
+    client = current_client()
+    if client is None:
+        return "Sign in to open reports", 401
 
     # Look up the report at click time: the presigned url expires after ~6 hours,
     # and a report_plan event can arrive before the PDF has finished rendering
-    with FlexreportClient(os.getenv("FLEXREPORT_USER"), os.getenv("FLEXREPORT_PWD")) as client:
-        report_data = client.reports.get([symbol], max_wait=0, progress=False)
+    report_data = client.reports.get([symbol], max_wait=0, progress=False)
 
     if not report_data["cached"]:
-        return no_update, "Report not ready yet, try again"
+        return "Report not ready yet, try again", 202
 
-    response = httpx.get(report_data["cached"][0]["url"])
-    response.raise_for_status()
-    return dcc.send_bytes(response.content, f"{symbol}.pdf"), "Download report"
+    return redirect(report_data["cached"][0]["url"])
+

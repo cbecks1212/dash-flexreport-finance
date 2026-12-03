@@ -1,3 +1,4 @@
+deploy
 __pycache__/
 *.env
 .venv

@@ -1,0 +1,108 @@
+name: Flexreport Finance Dash Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch: #manual run workflow for redeploy
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  IMAGE: 018861568394.dkr.ecr.us-east-1.amazonaws.com/flexreport-dash
+
+  AWS_REGION: us-east-1
+  CLUSTER: flexreport-api-cluster-2
+  SERVICE: flexreport-dash-task
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image locally
+        uses: docker/build-push-action@v7
+
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: flexreport-dash:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the image
+        run: docker run --rm --network none flexreport-dash:test python -c "from src.data_handlers.auth_callbacks import logout"
+
+      - name: Configure AWS credentials
+        if: github.ref == 'refs/heads/main'
+
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ecr
+        if: github.ref == 'refs/heads/main'
+
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push image tagged with the commit
+        if: github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency: production-deploy
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login To ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag commit to image as latest
+
+        run: docker buildx imagetools create --tag "${IMAGE}:latest" "${IMAGE}:${GITHUB_SHA}"
+
+      - name: Deploy to ECS
+        run: |
+          aws ecs update-service \
+            --cluster "$CLUSTER" \
+            --service "$SERVICE" \
+            --force-new-deployment \
+            --region "$AWS_REGION" \
+            > /dev/null
+          aws ecs wait services-stable \
+            --cluster "$CLUSTER" \
+            --services "$SERVICE" \
+            --region "$AWS_REGION"
