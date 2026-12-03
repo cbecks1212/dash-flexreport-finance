@@ -22,6 +22,9 @@ GOOGLE_ERRORS = {
     "account_conflict": "This Google account can't be linked to an existing Flexreport account. Sign in with your password instead.",
     "account_disabled": "This account isn't active yet. Check your email to confirm it.",
     "google_unavailable": "Couldn't reach Google. Try again in a moment.",
+    "invalid_state": "Google sign-in has to finish in the browser it started in. Try again.",
+    "verification_failed": "Google couldn't confirm this sign-in. Try again.",
+    "server_error": "Sign-in failed on our side. Try again in a moment.",
 }
 GOOGLE_ERROR_FALLBACK = "Google sign-in failed. Try again."
 

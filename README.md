@@ -4,7 +4,7 @@ A real-time stock event dashboard built with [Dash](https://dash.plotly.com/) an
 
 ## 1. What this is
 
-Pick one or more event types in the sidebar, and the app opens a live stream from the Flexreport Finance API and adds a card to the feed as each event arrives.
+Sign in, pick one or more event types in the topic menu, and the app opens a live stream from the Flexreport Finance API and adds a card to the feed as each event arrives.
 
 ## 2. How to run
 
@@ -13,7 +13,7 @@ You need Docker and a Flexreport Finance account. If you don't have one, registe
 1. Create a `.env` file in the project root with a secret key for the session cookie:
 
    ```
-   SECRET_KEY=<output of: python -c "import secrets; print(secrets.token_hex(32))">
+   DASH_SECRET_KEY=<output of: python -c "import secrets; print(secrets.token_hex(32))">
    ```
 
    `.env` is git-ignored. Don't commit it. Flexreport credentials don't go here: each user signs in in the app.
@@ -24,7 +24,7 @@ You need Docker and a Flexreport Finance account. If you don't have one, registe
    docker compose up --build
    ```
 
-3. Open http://localhost:8000, sign in (or sign up) with your Flexreport Finance account, and pick one or more topics in the sidebar.
+3. Open http://localhost:8000, sign in (or sign up) with your Flexreport Finance account or with Google, and pick one or more topics in the **Live Event Menu** that opens.
 
 Cards only arrive while there are events to stream, so most topics are quiet outside US market hours. The intraday charts also need a trading day: on weekends and holidays, gainer and loser cards show without a chart.
 
@@ -36,8 +36,8 @@ src/
 ├── auth/
 │   └── auth.py                    # who is signed in: one FlexreportClient per browser session
 ├── layout/
-│   ├── stream_layout.py           # serve_layout(), sidebar, feed, Live pill, and display_card()
-│   ├── signin_details.py          # sign-in / sign-up modal and the sidebar's account line
+│   ├── stream_layout.py           # serve_layout(), topic modal, toolbar, feed, Live pill, and display_card()
+│   ├── signin_details.py          # sign-in / sign-up modal and the header's account line
 │   ├── event_details.py           # the full update: the More Info modal's Current tab
 │   └── snapshot_details.py        # the company snapshot: the More Info modal's Company Snapshot tab
 └── data_handlers/
@@ -47,7 +47,7 @@ src/
 
 ### `main.py`
 
-Creates the app, sets `app.server.secret_key` (from `SECRET_KEY`), sets `app.layout = serve_layout`, registers the `/report/<symbol>` (`open_report`), `/logout`, `/login/google` and `/login/google/callback` routes on `app.server`, and imports `stream_callbacks` and `auth_callbacks`. That import runs the `@callback` decorators, which add the callbacks to Dash's global callback list. The app picks them up when it starts. `shared_storage=LocalSharedStorage()` is required for streaming callbacks over HTTP.
+Creates the app, sets `app.server.secret_key` (from `DASH_SECRET_KEY`), sets `app.layout = serve_layout`, registers the `/report/<symbol>` (`open_report`), `/logout`, `/login/google` and `/login/google/callback` routes on `app.server`, wraps `app.server.wsgi_app` in Werkzeug's `ProxyFix` (see Google sign-in below), and imports `stream_callbacks` and `auth_callbacks`. That import runs the `@callback` decorators, which add the callbacks to Dash's global callback list. The app picks them up when it starts. `shared_storage=LocalSharedStorage()` is required for streaming callbacks over HTTP.
 
 `app.layout` is the function `serve_layout`, not its result, so Dash builds the layout on every page load for that browser's session.
 
@@ -55,20 +55,24 @@ Creates the app, sets `app.server.secret_key` (from `SECRET_KEY`), sets `app.lay
 
 Each signed-in browser gets a `FlexreportClient` kept in server memory (`CLIENTS`), keyed by a random id (`sid`). The browser's Flask session cookie carries only that id and the email. The password never goes back to the browser, and the client renews its own bearer token. `sign_in` checks the credentials right away (the client is otherwise lazy), `sign_out` closes the client and clears the session, and `current_client()` returns this browser's client or `None`.
 
-Google sign-in ends with a Flexreport token, not a password, so `sign_in_with_google(code)` trades the code at `/auth/google/exchange` and keeps a `GoogleClient`: a `FlexreportClient` that holds that token instead of fetching one. It can't renew the token, so when it expires (`exp` in the token) `current_client()` returns `None` and the sign-in modal comes back. The email shown in the sidebar comes from the exchange response or the token's claims. Because the clients live in one process's memory, this needs the single gunicorn worker, and a restart signs everyone out.
+Google sign-in ends with a Flexreport token, not a password, so `sign_in_with_google(code)` trades the code at `/auth/google/exchange` and keeps a `GoogleClient`: a `FlexreportClient` that holds that token instead of fetching one. It can't renew the token, so when it expires (`exp` in the token) `current_client()` returns `None` and the sign-in modal comes back. The email shown in the header comes from the exchange response or the token's claims. Because the clients live in one process's memory, this needs the single gunicorn worker, and a restart signs everyone out.
 
 ### `layout/stream_layout.py`
 
-- `TOPIC_OPTIONS`: the event types in the sidebar dropdown (label shown, topic sent to the API). `report_plan` is not one of them: the app always subscribes to it in the background.
+- `TOPIC_OPTIONS`: the event types in the topic modal's checklist (label shown, topic sent to the API). `report_plan` is not one of them: the app always subscribes to it in the background.
 - `REPORT_EVENTS`: the filing and earnings events a research report is written from (8-K, 10-Q, transcript, earnings announcement, investor presentation).
-- `serve_layout()`: a two-column Bootstrap layout plus the sign-in modal, built per page load. The app is always rendered; the modal covers it while signed out, and the sign-in callback closes it, so signing in needs no reload. Dash also calls it once at startup without a request (to check callback ids); it returns the full layout then. The sidebar holds the multi-select dropdown (`event-type`) and its **Apply** button (`apply-topics`); the feed holds the title, the Live pill (`live-pill`), and the card grid (`card-container`). Below the topics, a **Filter feed** section (`feed-filters`, hidden until the first card arrives) holds the Ticker (`ticker-filter`) and Event type (`event-filter`) dropdowns. Three `dcc.Store`s back the feed: `applied-topics` holds the topics being streamed, `report-ready` holds the tickers whose report plan has arrived, and `feed-index` holds one `{symbol, event}` entry per card.
-- The sidebar ends with `account-bar`: the signed-in email and a **Sign out** link.
+- `serve_layout()`: a full-width Bootstrap layout plus two modals, built per page load. The app is always rendered; the sign-in modal covers it while signed out, and the sign-in callback closes it, so signing in needs no reload. Dash also calls it once at startup without a request (to check callback ids); it returns the full layout then.
+  - The header holds the title, the Live pill (`live-pill`) and, on the right, `account-bar`: the signed-in email and a **Sign out** link.
+  - Below it, the toolbar (`FEED_TOOLBAR`) has three buttons. **Symbols** (`symbols-btn`) and **Topics** (`topics-btn`) each open a popover with a checklist of what has arrived (`ticker-filter`, `event-filter`); they're disabled until the first card arrives. **Edit feed** (`edit-feed`) reopens the topic modal.
+  - Then the card grid (`card-container`).
+  - `topic_modal(is_open)` (**Live Event Menu**): the **Include prior events** switch (`past-event-switch`), the topic checklist (`event-type`) and **Apply** (`apply-topics`). It starts open when the user is already signed in; otherwise it opens once the sign-in modal closes.
+  - Four `dcc.Store`s back the feed: `applied-topics` holds the topics being streamed, `applied-history` whether the past 12 hours were loaded, `report-ready` the tickers whose report plan has arrived, and `feed-index` one `{symbol, event}` entry per card.
 - `display_card(record, index)`: turns one event into a card face. It adds a chart if the event carries one. The footer always has a **More Info** button, and for `REPORT_EVENTS` a report button, which starts disabled as "Creating new report…". The card's modal is sent empty: the browser only gets each event's full content when someone opens it.
 - `modal_body(record, index)`: the modal's two tabs, **Current** (the event) and **Company Snapshot** (a placeholder until the tab is opened). Built by `fill_modal` on first open.
 
 ### `layout/signin_details.py`
 
-`signin_modal(is_open, error)`: a modal with **Sign in** and **Sign up** tabs, an alert for errors (`error` shows a message from the last page load, such as a failed Google sign-in), a **Forgot password?** button, and a **Sign in / Sign up with Google** button on each tab. Both Google buttons are links to `/login/google`: the backend finds or creates the account, so it's one flow. It has a static backdrop and no close button, so only signing in closes it. `account_bar(email)` is the sidebar's account line.
+`signin_modal(is_open, error)`: a modal with **Sign in** and **Sign up** tabs, an alert for errors (`error` shows a message from the last page load, such as a failed Google sign-in), a **Forgot password?** button, and a **Sign in / Sign up with Google** button on each tab. Both Google buttons are links to `/login/google`: the backend finds or creates the account, so it's one flow. It has a static backdrop and no close button, so only signing in closes it. `account_bar(email)` is the header's account line.
 
 ### `layout/snapshot_details.py`
 
@@ -93,10 +97,10 @@ A tab with no data says so. If the snapshot couldn't be fetched, the whole tab s
 2. It looks up `current_client()` before starting anything: the session is only readable during the request, not from the producer thread. If the user is signed out (for example, the server restarted), it reopens the sign-in modal and stops.
 3. It checks `/is-market-open` and, when US markets are closed, shows a warning banner (`market-banner`) above the feed: cards will be sparse. The banner sits outside the card grid, so clearing the feed doesn't remove it. If the check fails, there's no banner.
 4. It then starts two background threads, because the client's calls are blocking:
-   - `load_history` fetches the past ~12 hours (the API's event cache) with `/get-realtime-events`, one call per topic. It reshapes those flat events to match the stream's `payload` nesting, sorts them oldest first, keeps only the newest `MAX_CARDS`, tags them `history`, and fetches each card's chart (`enrich`, one call per card, four at a time).
+   - `load_history` (only when **Include prior events** is on) fetches the past ~12 hours (the API's event cache) with `/get-realtime-events`, one call per topic. It reshapes those flat events to match the stream's `payload` nesting, sorts them oldest first, keeps only the newest `MAX_CARDS`, tags them `history`, and fetches each card's chart (`enrich`, one call per card, four at a time).
    - `stream_live` opens `client.events.stream(topics=selected + ["report_plan"])` right away, so nothing published while history loads is missed. One connection carries both the cards and the report plans.
 
-   Each thread fills its own `asyncio.Queue`. The callback drains the history queue first, then switches to the live one, so the feed stays in time order. An event that arrives from both (published while history loaded) is shown once. A past filing's report is already written, so its card gets an enabled **Download Report** button straight away (`display_card(..., live_report=False)`). That button has its own id type (`history-report-btn`), so `sync_report_buttons` never disables it.
+   Each thread fills its own `asyncio.Queue`. The callback drains the history queue first, then switches to the live one, so the feed stays in time order. With prior events off, it reads the live queue from the start. An event that arrives from both (published while history loaded) is shown once. A past filing's report is already written, so its card gets an enabled **Download Report** button straight away (`display_card(..., live_report=False)`). That button has its own id type (`history-report-btn`), so `sync_report_buttons` never disables it.
 5. The callback clears the feed and both stores, shows the Live pill, then waits on the queues and yields a `Patch()` that appends one card per event. A `Patch` sends only the new card to the browser instead of re-sending the whole feed.
    - The feed holds at most `MAX_CARDS` (60). Past that, the same `Patch` deletes the oldest card, and its `feed-index` entry goes too.
    - The event behind each card is kept on the server (`remember`, keyed by the card's index) for its modal. Dropped cards are forgotten, and the store is capped at 2,000 events across all users.
@@ -110,7 +114,7 @@ A tab with no data says so. If the snapshot couldn't be fetched, the whole tab s
 
 **`sync_report_buttons`: report readiness.** Runs whenever `report-ready` changes and sets every report button (`ALL`) at once: "Open report" if its ticker is in the store, otherwise disabled with "Creating new report…". A button's state depends only on its ticker.
 
-**Sidebar filters.** A `clientside_callback` runs in the browser whenever `feed-index` or either filter changes. It builds the Ticker and Event type options (with card counts) from the card ids, hides the cards that don't match (`ALL` card styles), and shows "No cards match the current filters" when none do. Because it reruns on every new card, cards that arrive while a filter is set obey it. When the feed is emptied (new topics), it hides the filters and resets them.
+**Toolbar filters.** A `clientside_callback` runs in the browser whenever `feed-index` or either filter changes. It builds the Ticker and Event type options (with card counts) from the card ids, hides the cards that don't match (`ALL` card styles), and shows "No cards match the current filters" when none do. Because it reruns on every new card, cards that arrive while a filter is set obey it. It also disables the **Symbols** and **Topics** buttons while the feed is empty and labels them with the number of active picks (e.g. "Symbols (2)"). When the feed is emptied (new topics), it resets the filters.
 
 **More Info modals.** Cards don't carry their modal's content, which keeps each card at about 3 KB plus its chart.
 
@@ -120,7 +124,11 @@ A tab with no data says so. If the snapshot couldn't be fetched, the whole tab s
 
 **`open_report`: report PDFs.** A plain Flask route that answers 401 when signed out, not a Dash callback: a Dash callback can't redirect the browser. Each report button is a link to `/report/<symbol>` that opens in a new tab. The route calls `client.reports.get([symbol])` and redirects to the presigned URL, which serves `application/pdf` with no attachment header, so the browser shows the PDF inline instead of downloading it. Because the tab opens straight from the click, popup blockers don't stop it. The route looks the report up at click time, not when the card arrives, for two reasons: the URL expires after about 6 hours, and a `report_plan` event can arrive before the PDF has finished rendering. In that case the tab shows "Report not ready yet, try again".
 
-**Apply.** Picking topics doesn't touch the server: two `clientside_callback`s run in the browser. Clicking **Apply** copies the dropdown's value into `applied-topics`, which starts (or restarts) the stream once. The button is disabled while the picks match what the feed is already streaming. Applying an empty selection clears the feed.
+**Topic modal and Apply.** Picking topics doesn't touch the server: these `clientside_callback`s run in the browser.
+
+- The topic modal opens when the sign-in modal closes (so a new sign-in is asked for its first topics) and from **Edit feed**, and closes on **Apply**. If the sign-in modal comes back (signed out mid-stream), it closes so the two don't stack.
+- **Apply** copies the checklist into `applied-topics` and the switch into `applied-history`, which starts (or restarts) the stream once.
+- **Apply** is disabled while both the topics and the switch match what the feed is already streaming. Applying an empty selection clears the feed.
 
 ### `data_handlers/auth_callbacks.py`
 
@@ -130,13 +138,13 @@ A tab with no data says so. If the snapshot couldn't be fetched, the whole tab s
 - **Sign up:** `flexreportfinance.register`, then signs the new account in. If the API rejects the registration (e.g. email taken), its message is shown. If the account can't sign in yet (e.g. the email must be confirmed first), it says so and switches to the Sign in tab.
 - **Forgot password:** `request_reset_password` with the Sign in email. It shows the same message whether or not the account exists, so the form doesn't reveal which emails are registered.
 
-**Google sign-in: two Flask routes (currently commented out).** The buttons in `signin_details.py` and the route registration in `main.py` are commented out until the backend allows this app's origin (see below). Uncomment those lines to enable it; the rest of the code stays in place. The browser has to leave the page for Google and come back, which a Dash callback can't do.
+**Google sign-in: two Flask routes.** The **Sign in / Sign up with Google** buttons link to `/login/google`. The browser has to leave the page for Google and come back, which a Dash callback can't do.
 
 1. `google_login` (`/login/google`): sends the browser to the backend's `/auth/google/login`, with `next` (the URL to come back to) and `product_type=web`. It also marks the session as mid-sign-in.
 2. The backend signs in with Google, finds or creates the account, and redirects to `/login/google/callback?fr_auth=<one-time code>`.
 3. `google_callback`: trades the code for a token (`sign_in_with_google`) and redirects to `/`, where `serve_layout` sees the session and leaves the modal closed. If the backend sent back an error (`?fr_auth_error=…`, e.g. cancelled at Google), the code is invalid or expired, or the browser never started a sign-in (a link carrying someone else's code), it redirects with an error that the modal shows once.
 
-The backend only returns to `next` URLs on its `WEB_ROOT_URL` origin (`safe_next`); anything else is sent to `WEB_ROOT_URL` instead. This app's origin (e.g. `http://localhost:8000`) has to be allowed there too. Behind a reverse proxy that terminates HTTPS, wrap `app.server.wsgi_app` in Werkzeug's `ProxyFix`, so the callback URL is built with `https` and the public host.
+The backend only sends the browser back to a `next` URL whose origin it allows (`safe_next`); anything else goes to its own web app (`WEB_ROOT_URL`) instead. This app's origin (e.g. `http://localhost:8000` locally, and the public URL in production) has to be in the backend's `GOOGLE_SIGNIN_RETURN_ORIGINS` (a comma-separated list of origins, set on the API service). Behind the load balancer, which terminates HTTPS, `ProxyFix` trusts its `X-Forwarded-Proto`, so the callback URL is built with `https`.
 
 **`logout`:** a Flask route that signs out and redirects to `/`. The reload also cancels the running stream.
 
@@ -144,7 +152,7 @@ The modal only hides the app: the server is what enforces sign-in, in the stream
 
 ### Serving
 
-The `dockerfile` runs gunicorn with **one worker and 8 threads**:
+The `Dockerfile` runs gunicorn with **one worker and 8 threads**:
 
-- **One worker:** the streams, `LocalSharedStorage`, and the signed-in clients (`auth.CLIENTS`) live in a single process. To scale past one worker or container, switch to the Redis shared storage (`DASH_SHARED_STORAGE=redis://...`), move the signed-in sessions to a shared store (a client object can't be shared, so that means encrypted credentials or API tokens), and give every worker the same `SECRET_KEY`.
+- **One worker:** the streams, `LocalSharedStorage`, and the signed-in clients (`auth.CLIENTS`) live in a single process. To scale past one worker or container, switch to the Redis shared storage (`DASH_SHARED_STORAGE=redis://...`), move the signed-in sessions to a shared store (a client object can't be shared, so that means encrypted credentials or API tokens), and give every worker the same `DASH_SECRET_KEY`.
 - **8 threads:** with the Flask backend, the browser polls for streamed frames, and each poll, page load, and report download needs a free thread.

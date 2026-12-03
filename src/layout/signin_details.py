@@ -1,4 +1,4 @@
-"""Sign-in / sign-up modal and the sidebar's account line. Layout only: the logic is in auth_callbacks.py."""
+"""Sign-in / sign-up modal and the header's account line. Layout only: the logic is in auth_callbacks.py."""
 
 from dash import html
 import dash_bootstrap_components as dbc
@@ -30,9 +30,8 @@ SIGN_IN_TAB = dbc.Tab(
             _field("signin-password", "Password", "password", "current-password"),
             dbc.Button("Sign in", id="signin-submit", color="primary", className="w-100"),
             dbc.Button("Forgot password?", id="forgot-password", color="link", size="sm", className="w-100 mt-2"),
-            # Google sign-in is off until the backend allows this app's origin (see main.py)
-            # _OR,
-            # _google_button("Sign in with Google"),
+            _OR,
+            _google_button("Sign in with Google"),
         ],
         className="pt-3",
     ),
@@ -50,8 +49,8 @@ SIGN_UP_TAB = dbc.Tab(
                 "A free Flexreport Finance account gives this dashboard its live feed.",
                 className="small text-muted text-center mt-2 mb-0",
             ),
-            # _OR,
-            # _google_button("Sign up with Google"),
+            _OR,
+            _google_button("Sign up with Google"),
         ],
         className="pt-3",
     ),
@@ -82,14 +81,13 @@ def signin_modal(is_open: bool, error: str | None = None):
 
 
 def account_bar(email: str | None):
-    """Sidebar line for the signed-in user. Sign out is a plain link: the /logout route reloads the page."""
+    """Header line for the signed-in user. Sign out is a plain link: the /logout route reloads the page."""
     if not email:
         return []
     return html.Div(
         [
-            html.Div("Signed in as", className="small text-muted"),
-            html.Div(email, className="small fw-bold text-truncate", title=email),
-            html.A("Sign out", href="/logout", className="small"),
+            html.Span(email, className="fw-bold text-truncate", title=email, style={"maxWidth": "240px"}),
+            html.A("Sign out", href="/logout"),
         ],
-        className="border-top pt-2 mt-3",
+        className="d-flex align-items-center gap-2 small",
     )
