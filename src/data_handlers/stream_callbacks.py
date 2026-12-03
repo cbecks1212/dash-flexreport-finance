@@ -116,10 +116,12 @@ def recent_events(client, topics):
 @callback(
     Output("card-container", "children"),
     Output("live-pill", "style"),
+    # Apply writes both stores in one update, so the stream (re)starts once either way
     Input("applied-topics", "data"),
+    Input("applied-history", "data"),
     prevent_initial_call=True
 )
-async def stream_new_events(selected_value):
+async def stream_new_events(selected_value, include_history):
     # report-ready and feed-index are updated with set_props, not declared as Outputs:
     # Dash holds back any callback whose input is an output of a still-running callback,
     # and this one runs for as long as the stream is open.
@@ -193,7 +195,8 @@ async def stream_new_events(selected_value):
             # Server ended the stream without an error
             put(live_queue, {"error": "stream closed"})
 
-    threading.Thread(target=load_history, daemon=True).start()
+    if include_history:
+        threading.Thread(target=load_history, daemon=True).start()
     threading.Thread(target=stream_live, daemon=True).start()
 
     # Clear the current feed
@@ -204,7 +207,8 @@ async def stream_new_events(selected_value):
     ready = set()  # tickers whose report plan has arrived
     seen = set()  # an event published while history loaded can come from both sources
     shown = deque()  # card indexes on the page, newest first
-    queue = history_queue
+    # Without history nothing sends HISTORY_DONE, so read the live queue from the start
+    queue = history_queue if include_history else live_queue
 
     try:
         while True:
@@ -256,7 +260,7 @@ async def stream_new_events(selected_value):
             patch.prepend(
                 dbc.Col(
                     display_card(event, index, live_report=not event.get("history")),
-                    # symbol and event in the id let the sidebar filters show/hide the card
+                    # symbol and event in the id let the toolbar filters show/hide the card
                     id={"type": "card-col", "index": index, "symbol": symbol or "", "event": event.get("event_type") or ""},
                     xs=12,
                     sm=6,
@@ -264,7 +268,7 @@ async def stream_new_events(selected_value):
                 )
             )
 
-            # Tells the sidebar filters a card arrived
+            # Tells the toolbar filters a card arrived
             index_patch = Patch()
             index_patch.prepend({"symbol": symbol, "event": event.get("event_type")})
 
@@ -282,33 +286,59 @@ async def stream_new_events(selected_value):
         stop_event.set()
 
 
-# Apply copies the dropdown's picks into applied-topics, which (re)starts the stream.
+# Apply copies the modal's picks (topics and the prior-events switch) into applied-topics and
+# applied-history, which (re)starts the stream.
 # Both run in the browser, so picking topics sends nothing to the server.
 clientside_callback(
-    "function(n_clicks, topics) { return topics || []; }",
+    "function(n_clicks, topics, history) { return [topics || [], history]; }",
     Output("applied-topics", "data"),
+    Output("applied-history", "data"),
     Input("apply-topics", "n_clicks"),
     State("event-type", "value"),
+    State("past-event-switch", "value"),
     prevent_initial_call=True
 )
 
-# Apply is only enabled while the picks differ from what the feed is streaming
+# Apply is only enabled while the picks (topics or the switch) differ from what the feed is streaming
 clientside_callback(
     """
-    function(topics, applied) {
+    function(topics, history, applied, appliedHistory) {
         const key = (t) => JSON.stringify([...(t || [])].sort());
-        return key(topics) === key(applied);
+        return key(topics) === key(applied) && Boolean(history) === Boolean(appliedHistory);
     }
     """,
     Output("apply-topics", "disabled"),
     Input("event-type", "value"),
+    Input("past-event-switch", "value"),
     Input("applied-topics", "data"),
+    Input("applied-history", "data"),
+)
+
+# The topic modal, run in the browser. It opens when the sign-in modal closes (a fresh sign-in
+# brings up the initial picks) and from Edit feed; Apply closes it. If the sign-in modal comes
+# back (signed out mid-stream), it closes so the two don't stack.
+# dbc.Modal sets is_open back to False itself when dismissed with the X or the backdrop.
+clientside_callback(
+    """
+    function(edit_clicks, apply_clicks, signin_open) {
+        const trigger = window.dash_clientside.callback_context.triggered_id;
+        if (trigger === "apply-topics" || signin_open) {
+            return false;
+        }
+        return true;
+    }
+    """,
+    Output("topic-modal", "is_open"),
+    Input("edit-feed", "n_clicks"),
+    Input("apply-topics", "n_clicks"),
+    Input("signin-modal", "is_open"),
+    prevent_initial_call=True
 )
 
 
 ALL_CARD_COLS = {"type": "card-col", "index": ALL, "symbol": ALL, "event": ALL}
 
-# Sidebar filters, run in the browser: no server thread, and the stream isn't restarted.
+# Toolbar filters (Symbols / Topics), run in the browser: no server thread, and the stream isn't restarted.
 # Re-runs on every new card (feed-index) so the options stay current and new cards respect the filters.
 clientside_callback(
     """
@@ -319,9 +349,12 @@ clientside_callback(
         tickers = tickers || [];
         events = events || [];
 
+        // A button's label counts its active picks, e.g. "Symbols (2)"
+        const label = (name, picks) => picks.length ? `${name} (${picks.length})` : name;
+
         if (!ids.length) {
-            // Empty feed (new topics or cleared): hide the filters and reset them
-            return [{display: "none"}, [], [], tickers.length ? [] : nu, events.length ? [] : nu, [], {display: "none"}];
+            // Empty feed (new topics or cleared): disable the filters and reset them
+            return [true, true, "Symbols", "Topics", [], [], tickers.length ? [] : nu, events.length ? [] : nu, [], {display: "none"}];
         }
 
         const count = (key) => ids.reduce((acc, id) => (acc[id[key]] = (acc[id[key]] || 0) + 1, acc), {});
@@ -339,10 +372,16 @@ clientside_callback(
         const cardStyles = shown.map(s => (s ? {} : {display: "none"}));
         const emptyStyle = shown.some(Boolean) ? {display: "none"} : {};
 
-        return [{}, tickerOptions, eventOptions, nu, nu, cardStyles, emptyStyle];
+        return [
+            false, false, label("Symbols", tickers), label("Topics", events),
+            tickerOptions, eventOptions, nu, nu, cardStyles, emptyStyle,
+        ];
     }
     """ % json.dumps(TOPIC_LABELS),
-    Output("feed-filters", "style"),
+    Output("symbols-btn", "disabled"),
+    Output("topics-btn", "disabled"),
+    Output("symbols-btn", "children"),
+    Output("topics-btn", "children"),
     Output("ticker-filter", "options"),
     Output("event-filter", "options"),
     Output("ticker-filter", "value"),
@@ -437,4 +476,3 @@ def open_report(symbol):
         return "Report not ready yet, try again", 202
 
     return redirect(report_data["cached"][0]["url"])
-

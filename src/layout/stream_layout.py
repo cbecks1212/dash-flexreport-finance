@@ -25,68 +25,59 @@ REPORT_EVENTS = {"8k_release", "financials_release", "transcript_update", "eps_r
 CREATING_REPORT = "Creating new report…"
 OPEN_REPORT = "Open report"
 
-SIDEBAR_CONTENT = [
-    html.H5("Topics", className="text-muted"),
-    dcc.Dropdown(
-        id="event-type",
-        options=TOPIC_OPTIONS,
-        value=[],
-        multi=True,
-        placeholder="Select event types",
-    ),
-    # The stream only restarts on Apply, not on every pick; enabled while the picks differ from the feed
-    dbc.Button("Apply", id="apply-topics", size="sm", color="primary", className="w-100 mt-2", disabled=True),
-    # Shown once cards arrive; options are built in the browser from the cards in the feed
-    html.Div(
-        [
-            html.Hr(),
-            html.H5("Filter feed", className="text-muted"),
-            html.Label("Ticker", htmlFor="ticker-filter", className="small text-muted"),
-            dcc.Dropdown(id="ticker-filter", options=[], value=[], multi=True, placeholder="All tickers", className="mb-2"),
-            html.Label("Event type", htmlFor="event-filter", className="small text-muted"),
-            dcc.Dropdown(id="event-filter", options=[], value=[], multi=True, placeholder="All event types"),
-        ],
-        id="feed-filters",
-        style={"display": "none"},
-    ),
-]
 
-FEED = dbc.Col(
-    [
-        html.Div(
-            [
-                html.H2("Real-time Stock Feed", className="text-muted mb-0"),
-                dbc.Badge(
-                    [
-                        html.Span(className="spinner-grow spinner-grow-sm text-success me-1"),
-                        "Live",
-                    ],
-                    id="live-pill",
-                    pill=True,
-                    color="light",
-                    text_color="dark",
-                    className="border ms-2",
-                    style={"display": "none"},
+def topic_modal(is_open: bool):
+    """Picks the topics the feed streams. Opens after sign-in (and on load when already signed in)
+    and from the Edit feed button; Apply closes it (the topic modal callback in stream_callbacks.py)."""
+    return dbc.Modal(
+        [
+            dbc.ModalHeader(dbc.ModalTitle("Live Event Menu"), close_button=True),
+            dbc.ModalBody(
+                [
+                    html.P("Choose the events to stream into your feed.", className="small text-muted"),
+                    dbc.Switch(id="past-event-switch", label="Include prior events", value=False),
+                    dbc.Checklist(id="event-type", options=TOPIC_OPTIONS, value=[]),
+                ]
+            ),
+            dbc.ModalFooter(
+                # The stream only restarts on Apply, not on every pick; enabled while the picks differ from the feed
+                dbc.Button("Apply", id="apply-topics", color="primary", className="w-100", disabled=True),
+            ),
+        ],
+        id="topic-modal",
+        is_open=is_open,
+        centered=True,
+    )
+
+
+def _filter_button(id_, label, checklist_id):
+    """A toolbar button whose popover holds a checklist. Options are built in the browser from
+    the cards in the feed (the toolbar filters callback in stream_callbacks.py); disabled until cards arrive."""
+    return html.Div(
+        [
+            dbc.Button(label, id=id_, size="sm", color="secondary", outline=True, disabled=True),
+            dbc.Popover(
+                dbc.PopoverBody(
+                    dbc.Checklist(id=checklist_id, options=[], value=[]),
+                    style={"maxHeight": "320px", "overflowY": "auto"},
                 ),
-            ],
-            className="d-flex align-items-center justify-content-center gap-2 border-bottom pb-2 mb-3",
-        ),
-        html.Div(id="market-banner"),  # filled by the stream when US markets are closed
-        dbc.Row(
-            id="card-container",
-            children=[],
-            className="g-3"
-        ),
-        html.P(
-            "No cards match the current filters.",
-            id="filter-empty",
-            className="text-muted text-center mt-4",
-            style={"display": "none"},
-        ),
+                target=id_,
+                trigger="legacy",  # opens on click, closes on a click outside, stays open while picking
+                placement="bottom-start",
+            ),
+        ]
+    )
+
+
+FEED_TOOLBAR = html.Div(
+    [
+        _filter_button("symbols-btn", "Symbols", "ticker-filter"),
+        _filter_button("topics-btn", "Topics", "event-filter"),
+        dbc.Button("Edit feed", id="edit-feed", size="sm", color="primary", className="ms-auto"),
     ],
-    width=9,
-    className="p-3",
+    className="d-flex align-items-center gap-2 mb-3",
 )
+
 
 def serve_layout():
     """Built on every page load (app.layout = serve_layout), so it reflects this browser's session.
@@ -99,22 +90,53 @@ def serve_layout():
     email = current_email()
     # A failed Google sign-in comes back here with its message (shown once)
     error = flask.session.pop("auth_error", None) if flask.has_request_context() else None
-    sidebar = dbc.Col(
-        SIDEBAR_CONTENT + [html.Div(account_bar(email), id="account-bar")],
-        width=3,
-        className="bg-light border-end vh-100 sticky-top p-3",
+    header = html.Div(
+        [
+            html.Div(
+                [
+                    html.H2("Real-time Stock Feed", className="text-muted mb-0"),
+                    dbc.Badge(
+                        [
+                            html.Span(className="spinner-grow spinner-grow-sm text-success me-1"),
+                            "Live",
+                        ],
+                        id="live-pill",
+                        pill=True,
+                        color="light",
+                        text_color="dark",
+                        className="border ms-2",
+                        style={"display": "none"},
+                    ),
+                ],
+                className="d-flex align-items-center gap-2",
+            ),
+            html.Div(account_bar(email), id="account-bar"),
+        ],
+        className="d-flex align-items-center justify-content-between border-bottom pb-2 mb-3",
     )
     return dbc.Container(
         [
-            dbc.Row([sidebar, FEED], className="g-0"),
+            header,
+            html.Div(id="market-banner"),  # filled by the stream when US markets are closed
+            FEED_TOOLBAR,
+            dbc.Row(id="card-container", children=[], className="g-3"),
+            html.P(
+                "No cards match the current filters.",
+                id="filter-empty",
+                className="text-muted text-center mt-4",
+                style={"display": "none"},
+            ),
             dcc.Store(id="applied-topics", data=[]),  # the topics the feed is streaming
+            dcc.Store(id="applied-history", data=True),  # whether the feed loaded the past 12 hours; matches the switch's default
             dcc.Store(id="report-ready", data=[]),  # tickers whose report plan has arrived
-            dcc.Store(id="feed-index", data=[]),  # {symbol, event} per card, drives the sidebar filters
+            dcc.Store(id="feed-index", data=[]),  # {symbol, event} per card, drives the toolbar filters
             signin_modal(is_open=email is None, error=error),
+            # Signed in already: ask for topics straight away. Signed out: opened once sign-in closes its modal.
+            topic_modal(is_open=email is not None),
         ],
         fluid=True,
+        className="p-3",
     )
-
 
 
 def _loading(text):
@@ -149,7 +171,7 @@ def display_card(record: dict, index: str, live_report = True):
     symbol = record.get("symbol")
     label = TOPIC_LABELS.get(event_type, event_type)
     #key = "change_summary" if event_type == "company_update" else "summary"
-    if event_type == "change_summary":
+    if event_type == "company_update":
         key = "change_summary"
     elif event_type == "financials_release":
         key = "variant_perception"
